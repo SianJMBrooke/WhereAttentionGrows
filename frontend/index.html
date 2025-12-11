@@ -1,0 +1,852 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Semantic Neurodivergent Wireframe Tree</title>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: #000;
+      color: #eee;
+      font-family: system-ui, sans-serif;
+    }
+    #overlay {
+      position: fixed;
+      top: 10px;
+      left: 10px;
+      z-index: 10;
+      color: #ccc;
+      font-size: 14px;
+      background: rgba(0,0,0,0.6);
+      padding: 6px 10px;
+      border-radius: 4px;
+      max-width: 40vw;
+    }
+  </style>
+</head>
+<body>
+  <div id="overlay">Semantic Wireframe Tree — starting…</div>
+  <canvas id="c"></canvas>
+
+  <!-- Three.js with global THREE, FontLoader, TextGeometry -->
+  <script src="https://unpkg.com/three@0.123.0/build/three.min.js"></script>
+  <script src="https://unpkg.com/three@0.123.0/examples/js/loaders/FontLoader.js"></script>
+  <script src="https://unpkg.com/three@0.123.0/examples/js/geometries/TextGeometry.js"></script>
+
+  <script>
+    const overlay = document.getElementById('overlay');
+    const canvas  = document.getElementById('c');
+
+    let renderer, scene, camera;
+    let font = null;
+    let currentTree = null;
+    let particleSystem = null;
+
+    // Orbit params – fixed, like your original setup, but a bit higher
+    let orbitAngle  = 0;
+    let orbitRadius = 70;   // camera distance from tree centre
+    let orbitHeight = 30;   // camera Y position
+    const orbitTarget = new THREE.Vector3(0, 20, 0); // where the camera looks
+
+    let currentSeedMesh = null;
+    let currentNeonColor = 0xffffff;
+    let lastNeonColor = null;   // <--- track last text colour
+
+    // === CONFIG ===
+    const MIN_LABEL_SPACING = 4.0;       // spacing between branch labels
+    const ROTATION_SPEED = 0.002;        // slow camera orbit
+    const ORBIT_DURATION_MS = 12000;     // time to show full tree before explosion
+    const GROUND_SIZE = 40;              // size of square ground patch (world units)
+
+    function delay(ms) {
+      return new Promise(r => setTimeout(r, ms));
+    }
+
+    function radiusForDepth(depth) {
+      const base = 1.3;
+      const r = base * Math.pow(0.78, depth);
+      return Math.max(0.08, r);
+    }
+
+    async function fetchTree() {
+      const res = await fetch('http://localhost:5000/tree', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ max_words: 200 })
+      });
+      if (!res.ok) throw new Error('Failed to fetch /tree: ' + res.status);
+      return await res.json();
+    }
+
+    // High-contrast palette for black background & white wireframe
+    const TEXT_COLOURS = [
+      0xff4080, // pink
+      0x00ffff, // cyan
+      0x00ff80, // green-cyan
+      0xffff00, // yellow
+      0xffa000, // orange
+      0x40ff40, // bright green
+      0x9c27ff, // purple
+    ];
+
+    function randomNeonColor() {
+      // Choose from TEXT_COLOURS but avoid repeating the last colour used
+      let candidates = TEXT_COLOURS;
+      if (lastNeonColor !== null && TEXT_COLOURS.length > 1) {
+        candidates = TEXT_COLOURS.filter(c => c !== lastNeonColor);
+      }
+      const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+      lastNeonColor = chosen;
+      return chosen;
+    }
+
+    // --------------------------------------------------
+    // THREE SETUP
+    // --------------------------------------------------
+    function initThree() {
+      renderer = new THREE.WebGLRenderer({
+        canvas,
+        antialias: true,
+        alpha: false,
+        powerPreference: "high-performance"
+      });
+      renderer.setPixelRatio(Math.min(2.0, window.devicePixelRatio * 1.5));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setClearColor(0x000000, 1);
+
+      renderer.outputEncoding = THREE.sRGBEncoding;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+
+      scene = new THREE.Scene();
+
+      camera = new THREE.PerspectiveCamera(
+        60, // wider FOV so more of the tree stays in frame
+        window.innerWidth / window.innerHeight,
+        0.1,
+        260
+      );
+      camera.position.set(
+        Math.cos(orbitAngle) * orbitRadius,
+        orbitHeight,
+        Math.sin(orbitAngle) * orbitRadius
+      );
+      camera.lookAt(orbitTarget);
+
+      scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+
+      const key = new THREE.DirectionalLight(0xffffff, 1.0);
+      key.position.set(30, 55, 30);
+      scene.add(key);
+
+      const rim = new THREE.DirectionalLight(0xffffff, 0.7);
+      rim.position.set(-35, 20, -35);
+      scene.add(rim);
+
+      // === MESH GRID GROUND (no vignette) ===
+      const groundGeo = new THREE.PlaneGeometry(GROUND_SIZE, GROUND_SIZE, 24, 24);
+      const wireGeo = new THREE.WireframeGeometry(groundGeo);
+      const gridMat = new THREE.LineBasicMaterial({
+        color: 0x444444,
+        transparent: true,
+        opacity: 0.9
+      });
+      const groundGrid = new THREE.LineSegments(wireGeo, gridMat);
+      groundGrid.rotation.x = -Math.PI / 2;
+      groundGrid.position.y = 0;
+      scene.add(groundGrid);
+
+      window.addEventListener('resize', onResize);
+    }
+
+    function onResize() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    }
+
+    // --------------------------------------------------
+    // BRANCH GEOMETRY: CYLINDER + WIREFRAME
+    // --------------------------------------------------
+    function createBranchGroup(start, end, depth) {
+      const dir = new THREE.Vector3().subVectors(end, start);
+      const length = dir.length();
+
+      const rBottom = radiusForDepth(depth);
+      const rTop    = radiusForDepth(depth + 1);
+
+      const radialSegments = 8;
+      const cylGeo = new THREE.CylinderGeometry(
+        rTop,
+        rBottom,
+        length,
+        radialSegments,
+        1,
+        true
+      );
+
+      const solidMat = new THREE.MeshBasicMaterial({
+        color: 0x101010,
+        wireframe: false
+      });
+      const cyl = new THREE.Mesh(cylGeo, solidMat);
+
+      const mid = new THREE.Vector3().addVectors(start, end).multiplyScalar(0.5);
+      cyl.position.copy(mid);
+
+      const up = new THREE.Vector3(0, 1, 0);
+      cyl.quaternion.setFromUnitVectors(up, dir.clone().normalize());
+
+      const wireGeo = new THREE.WireframeGeometry(cylGeo);
+      const wireMat = new THREE.LineBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.0
+      });
+      const wire = new THREE.LineSegments(wireGeo, wireMat);
+      wire.position.copy(mid);
+      wire.quaternion.copy(cyl.quaternion);
+
+      const group = new THREE.Group();
+      group.add(cyl);
+      group.add(wire);
+
+      group.visible = false;
+      group.scale.y = 0.01;
+      group.userData = {
+        depth,
+        start: start.clone(),
+        end: end.clone(),
+        length: 0,
+        growth: 0
+      };
+
+      return group;
+    }
+
+    // --------------------------------------------------
+    // WORD MESHES FOR BRANCHES
+    // --------------------------------------------------
+    function createSegmentWordMesh(word, seg) {
+      const start = seg.startVec;
+      const end   = seg.endVec;
+      const depth = seg.depth || 0;
+
+      const r = radiusForDepth(depth);
+      const baseSize = Math.max(0.9 * r, 1.1);
+
+      const geo = new THREE.TextGeometry(word, {
+        font,
+        size: baseSize,
+        height: r * 0.14,
+        curveSegments: 6,
+        bevelEnabled: false
+      });
+      geo.computeBoundingBox();
+      const bbox = geo.boundingBox;
+      const w = bbox.max.x - bbox.min.x;
+      const h = bbox.max.y - bbox.min.y;
+      geo.translate(-w / 2, -h / 2, 0);
+
+      const mat = new THREE.MeshBasicMaterial({
+        color: currentNeonColor
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+
+      const dir = new THREE.Vector3().subVectors(end, start).normalize();
+      const upWorld = new THREE.Vector3(0, 1, 0);
+      let normal = new THREE.Vector3().crossVectors(dir, upWorld);
+      if (normal.lengthSq() < 1e-4) {
+        normal = new THREE.Vector3().crossVectors(dir, new THREE.Vector3(1, 0, 0));
+      }
+      normal.normalize();
+
+      const mid = new THREE.Vector3().addVectors(start, end).multiplyScalar(0.5);
+      const offsetOut   = radiusForDepth(depth) * 1.15;
+      const alongOffset = dir.clone().multiplyScalar(0.6 * radiusForDepth(depth));
+      mesh.position.copy(
+        mid.clone()
+          .add(alongOffset)
+          .add(normal.multiplyScalar(offsetOut))
+      );
+
+      const xAxis = dir.clone().normalize();
+      const zAxis = normal.clone().normalize();
+      const yAxis = new THREE.Vector3().crossVectors(zAxis, xAxis).normalize();
+
+      const basis = new THREE.Matrix4();
+      basis.makeBasis(xAxis, yAxis, zAxis);
+      mesh.quaternion.setFromRotationMatrix(basis);
+
+      mesh.visible = false;
+      mesh.userData.baseSize = baseSize;
+      return mesh;
+    }
+
+    // --------------------------------------------------
+    // SEED WORD ON THE GROUND (IN FRONT OF TREE)
+    // --------------------------------------------------
+    function createSeedWordMesh(seed, color) {
+      const baseSize = GROUND_SIZE * 0.18;
+
+      const geo = new THREE.TextGeometry(seed, {
+        font,
+        size: baseSize,
+        height: 0.4,
+        curveSegments: 10,
+        bevelEnabled: false
+      });
+      geo.computeBoundingBox();
+      const bbox = geo.boundingBox;
+      const w = bbox.max.x - bbox.min.x;
+      const h = bbox.max.y - bbox.min.y;
+
+      geo.translate(-w / 2, -h / 2, 0);
+
+      const mat = new THREE.MeshBasicMaterial({
+        color,
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+
+      // ensure fits comfortably inside ground
+      const desiredWidth = GROUND_SIZE * 0.6;
+      if (w > desiredWidth) {
+        const s = desiredWidth / w;
+        mesh.scale.set(s, s, s);
+      }
+
+      const forwardOffset = GROUND_SIZE * 0.3;
+      mesh.position.set(0, 0.05, forwardOffset);
+      mesh.rotation.x = -Math.PI / 2;
+
+      mesh.visible = true;
+      return mesh;
+    }
+
+    // --------------------------------------------------
+    // BUILD TREE (BRANCHES ONLY)
+    // --------------------------------------------------
+    function buildTreeMeshes(data) {
+      const group = new THREE.Group();
+      const segments = data.segments;
+      const labelPositions = [];
+
+      for (const seg of segments) {
+        const start = new THREE.Vector3(seg.start[0], seg.start[1], seg.start[2]);
+        const end   = new THREE.Vector3(seg.end[0],   seg.end[1],   seg.end[2]);
+
+        seg.startVec = start;
+        seg.endVec   = end;
+        seg.growth   = 0;
+        seg.wordMesh = null;
+        seg.wordMeshAdded = false;
+
+        seg.branchGroup = createBranchGroup(start, end, seg.depth);
+        group.add(seg.branchGroup);
+      }
+
+      scene.add(group);
+      return {
+        group,
+        segments,
+        seed: data.seed,
+        labelPositions,
+      };
+    }
+
+    function disposeTree(tree) {
+      if (!tree) return;
+      for (const seg of tree.segments) {
+        if (seg.branchGroup) {
+          seg.branchGroup.traverse(obj => {
+            if (obj.isMesh || obj.isLineSegments) {
+              if (obj.geometry) obj.geometry.dispose();
+              if (obj.material) obj.material.dispose();
+            }
+          });
+        }
+        if (seg.wordMesh) {
+          if (seg.wordMesh.geometry) seg.wordMesh.geometry.dispose();
+          if (seg.wordMesh.material) seg.wordMesh.material.dispose();
+        }
+      }
+      if (tree.group && tree.group.parent) {
+        scene.remove(tree.group);
+      }
+    }
+
+    function disposeSeedMesh(mesh) {
+      if (!mesh) return;
+      if (mesh.parent) mesh.parent.remove(mesh);
+      if (mesh.geometry) mesh.geometry.dispose();
+      if (mesh.material) mesh.material.dispose();
+    }
+
+    // --------------------------------------------------
+    // GROWTH ANIMATION – ONE SEGMENT AT A TIME
+    // --------------------------------------------------
+    function animateTreeGrowth(tree) {
+      return new Promise(resolve => {
+        let segIndex = 0;
+        let localProgress = 0;
+
+        const perSegmentMs = 300; // growth speed
+        let lastTime = performance.now();
+
+        function tick(now) {
+          const dt = now - lastTime;
+          lastTime = now;
+
+          if (segIndex >= tree.segments.length) {
+            resolve();
+            return;
+          }
+
+          const seg = tree.segments[segIndex];
+          const parent = seg.parent;
+          const parentDone =
+            parent === null ||
+            parent === undefined ||
+            (parent >= 0 && tree.segments[parent].growth >= 1);
+
+          if (!parentDone) {
+            requestAnimationFrame(tick);
+            return;
+          }
+
+          localProgress += dt / perSegmentMs;
+          const tLocal = Math.min(localProgress, 1.0);
+          seg.growth = tLocal;
+
+          const g = seg.branchGroup;
+          if (tLocal > 0) {
+            g.visible = true;
+            g.scale.y = 0.01 + tLocal;
+            const wire = g.children[1];
+            wire.material.opacity = tLocal;
+          }
+
+          if (tLocal >= 1) {
+            seg.growth = 1;
+
+            if (seg.word && !seg.wordMeshAdded && segIndex !== 0) {
+              const mesh = createSegmentWordMesh(seg.word, seg);
+
+              let pos = mesh.position.clone();
+              let scale = 1.0;
+              const MIN_SCALE = 0.35;
+              const SHRINK_FACTOR = 0.7;
+              let attempts = 0;
+              const MAX_ATTEMPTS = 6;
+
+              while (attempts < MAX_ATTEMPTS) {
+                let ok = true;
+                const effectiveSpacing = MIN_LABEL_SPACING * scale;
+
+                for (const p of tree.labelPositions) {
+                  if (p.distanceTo(pos) < effectiveSpacing) {
+                    ok = false;
+                    break;
+                  }
+                }
+
+                if (ok) break;
+
+                scale *= SHRINK_FACTOR;
+                if (scale < MIN_SCALE) {
+                  scale = MIN_SCALE;
+                  break;
+                }
+                mesh.scale.set(scale, scale, scale);
+                attempts++;
+              }
+
+              tree.group.add(mesh);
+              seg.wordMesh = mesh;
+              mesh.visible = true;
+              seg.wordMeshAdded = true;
+              tree.labelPositions.push(mesh.position.clone());
+            }
+
+            segIndex += 1;
+            localProgress = 0;
+          }
+
+          requestAnimationFrame(tick);
+        }
+
+        requestAnimationFrame(tick);
+      });
+    }
+
+    // --------------------------------------------------
+    // PARTICLE EXPLOSION + SIMPLE OUTWARD + REASSEMBLE
+    // --------------------------------------------------
+    function sampleTreePoints(tree, nPerSegment = 20) {
+      const pts = [];
+      for (const seg of tree.segments) {
+        const s = seg.startVec, e = seg.endVec;
+        for (let i = 0; i < nPerSegment; i++) {
+          const t = Math.random();
+          const p = new THREE.Vector3().lerpVectors(s, e, t);
+          pts.push(p);
+        }
+      }
+      return pts;
+    }
+
+    function sampleSeedMeshPoints(mesh, maxSamples = 600) {
+      if (!mesh || !mesh.geometry) return [];
+      const geom = mesh.geometry;
+
+      let posAttr = null;
+      if (geom.attributes && geom.attributes.position) {
+        posAttr = geom.attributes.position;
+      }
+
+      const pts = [];
+      mesh.updateMatrixWorld(true);
+
+      if (posAttr && posAttr.array && typeof posAttr.count === 'number') {
+        const count = posAttr.count;
+        const step = Math.max(1, Math.floor(count / maxSamples));
+        for (let i = 0; i < count; i += step) {
+          const v = new THREE.Vector3(
+            posAttr.array[i*3],
+            posAttr.array[i*3+1],
+            posAttr.array[i*3+2]
+          );
+          v.applyMatrix4(mesh.matrixWorld);
+          pts.push(v);
+        }
+      } else if (geom.vertices && geom.vertices.length) {
+        const verts = geom.vertices;
+        const step = Math.max(1, Math.floor(verts.length / maxSamples));
+        for (let i = 0; i < verts.length; i += step) {
+          const v = verts[i].clone();
+          v.applyMatrix4(mesh.matrixWorld);
+          pts.push(v);
+        }
+      }
+      return pts;
+    }
+
+    function computeSeedTargetPositions(word, particleCount) {
+      const baseSize = GROUND_SIZE * 0.18;
+      const geo = new THREE.TextGeometry(word, {
+        font,
+        size: baseSize,
+        height: 0.4,
+        curveSegments: 10,
+        bevelEnabled: false
+      });
+      geo.computeBoundingBox();
+      const bbox = geo.boundingBox;
+      let w = bbox.max.x - bbox.min.x;
+      let h = bbox.max.y - bbox.min.y;
+
+      geo.translate(-w / 2, -h / 2, 0);
+
+      const desiredWidth = GROUND_SIZE * 0.6;
+      let geomScale = 1.0;
+      if (w > desiredWidth) {
+        geomScale = desiredWidth / w;
+      }
+
+      const forwardOffset = GROUND_SIZE * 0.3;
+      const matRot = new THREE.Matrix4().makeRotationX(-Math.PI / 2);
+      const matTrans = new THREE.Matrix4().makeTranslation(0, 0.05, forwardOffset);
+      const mat = new THREE.Matrix4().multiplyMatrices(matTrans, matRot);
+
+      const vertices = [];
+
+      if (geo.attributes && geo.attributes.position) {
+        const posAttr = geo.attributes.position;
+        const vCount = posAttr.count;
+        for (let i = 0; i < vCount; i++) {
+          const v = new THREE.Vector3(
+            posAttr.array[i*3]   * geomScale,
+            posAttr.array[i*3+1] * geomScale,
+            posAttr.array[i*3+2] * geomScale
+          );
+          v.applyMatrix4(mat);
+          vertices.push(v);
+        }
+      } else if (geo.vertices && geo.vertices.length) {
+        for (const vOrig of geo.vertices) {
+          const v = vOrig.clone().multiplyScalar(geomScale);
+          v.applyMatrix4(mat);
+          vertices.push(v);
+        }
+      } else {
+        const target = new Float32Array(particleCount * 3);
+        geo.dispose();
+        return target;
+      }
+
+      const target = new Float32Array(particleCount * 3);
+      for (let i = 0; i < particleCount; i++) {
+        const v = vertices[i % vertices.length];
+        target[i*3]   = v.x;
+        target[i*3+1] = v.y;
+        target[i*3+2] = v.z;
+      }
+
+      geo.dispose();
+      return target;
+    }
+
+    function startExplosion(tree, seedMesh, nextSeedWord) {
+      const treePts = sampleTreePoints(tree, 15);
+      const seedPts = sampleSeedMeshPoints(seedMesh, 400);
+      const pts = treePts.concat(seedPts);
+
+      const count = pts.length;
+      if (count === 0) {
+        particleSystem = null;
+        return;
+      }
+
+      const geom = new THREE.BufferGeometry();
+      const pos = new Float32Array(count * 3);
+      const vel = new Float32Array(count * 3);
+
+      for (let i = 0; i < count; i++) {
+        const p = pts[i];
+        pos[i*3]   = p.x;
+        pos[i*3+1] = p.y;
+        pos[i*3+2] = p.z;
+
+        const d = new THREE.Vector3(
+          Math.random() - 0.5,
+          Math.random() + 0.1,
+          Math.random() - 0.5
+        ).normalize().multiplyScalar(12);
+        vel[i*3]   = d.x;
+        vel[i*3+1] = d.y;
+        vel[i*3+2] = d.z;
+      }
+
+      geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      geom.setAttribute('velocity', new THREE.BufferAttribute(vel, 3));
+
+      const mat = new THREE.PointsMaterial({
+        color: 0xffffff,
+        size: 0.18,
+        transparent: true,
+        opacity: 1
+      });
+
+      const mesh = new THREE.Points(geom, mat);
+      scene.add(mesh);
+
+      const targetPositions = computeSeedTargetPositions(nextSeedWord, count);
+      const initialPositions = new Float32Array(pos.length);
+      initialPositions.set(pos);
+
+      tree.group.visible = false;
+      if (seedMesh && seedMesh.parent) {
+        seedMesh.parent.remove(seedMesh);
+      }
+
+      particleSystem = {
+        mesh,
+        initialPositions,
+        targetPositions,
+        startTime: performance.now(),
+        outwardDuration: 1500,
+        reassembleDuration: 2000
+      };
+    }
+
+    function updateParticles(time) {
+      if (!particleSystem) return;
+      const ps = particleSystem;
+      const mesh = ps.mesh;
+      const posAttr = mesh.geometry.attributes.position;
+      const velAttr = mesh.geometry.attributes.velocity;
+
+      const age = time - ps.startTime;
+      const outT = ps.outwardDuration;
+      const totalT = ps.outwardDuration + ps.reassembleDuration;
+
+      if (age < outT) {
+        const f = age / outT;
+        const init = ps.initialPositions;
+        const vel = velAttr.array;
+        const N = posAttr.count;
+
+        for (let i = 0; i < N; i++) {
+          const i3 = i * 3;
+          posAttr.array[i3]   = init[i3]   + vel[i3]   * f;
+          posAttr.array[i3+1] = init[i3+1] + vel[i3+1] * f;
+          posAttr.array[i3+2] = init[i3+2] + vel[i3+2] * f;
+        }
+        posAttr.needsUpdate = true;
+        mesh.material.opacity = 1.0;
+      } else if (age < totalT) {
+        const u = (age - outT) / ps.reassembleDuration;
+        const init = ps.initialPositions;
+        const vel = velAttr.array;
+        const targ = ps.targetPositions;
+        const N = posAttr.count;
+
+        for (let i = 0; i < N; i++) {
+          const i3 = i * 3;
+          const explodedX = init[i3]   + vel[i3];
+          const explodedY = init[i3+1] + vel[i3+1];
+          const explodedZ = init[i3+2] + vel[i3+2];
+
+          posAttr.array[i3]   = explodedX * (1 - u) + targ[i3]   * u;
+          posAttr.array[i3+1] = explodedY * (1 - u) + targ[i3+1] * u;
+          posAttr.array[i3+2] = explodedZ * (1 - u) + targ[i3+2] * u;
+        }
+        posAttr.needsUpdate = true;
+        mesh.material.opacity = 1.0 - 0.5 * u;
+      } else {
+        scene.remove(mesh);
+        mesh.geometry.dispose();
+        mesh.material.dispose();
+        particleSystem = null;
+      }
+    }
+
+    function waitParticles() {
+      return new Promise(res => {
+        function check() {
+          if (!particleSystem) res();
+          else requestAnimationFrame(check);
+        }
+        check();
+      });
+    }
+
+    // --------------------------------------------------
+    // EXPLOSION + MORPH INTO NEXT SEED
+    // --------------------------------------------------
+    async function explodeAndMorphToNextSeed(tree, seedMesh) {
+      overlay.textContent = `Tree for "${tree.seed}" complete — exploding…`;
+
+      const nextNeonColor = randomNeonColor();
+
+      const nextTreeData = await fetchTree();
+
+      startExplosion(tree, seedMesh, nextTreeData.seed);
+
+      await waitParticles();
+
+      const nextSeedMesh = createSeedWordMesh(nextTreeData.seed, nextNeonColor);
+      scene.add(nextSeedMesh);
+
+      return { nextTreeData, nextSeedMesh, nextNeonColor };
+    }
+
+    // --------------------------------------------------
+    // MAIN CYCLE
+    // --------------------------------------------------
+    async function runCycle(initialTreeData = null, initialSeedMesh = null, initialNeonColor = null) {
+      let treeData, seedMesh, neonColor;
+
+      if (initialTreeData && initialSeedMesh && initialNeonColor !== null) {
+        treeData = initialTreeData;
+        seedMesh = initialSeedMesh;
+        neonColor = initialNeonColor;
+        currentNeonColor = neonColor;
+
+        if (!seedMesh.parent) {
+          scene.add(seedMesh);
+        }
+        overlay.textContent = `Growing new tree from seed: "${treeData.seed}"`;
+      } else {
+        overlay.textContent = 'Requesting new neurodivergent tree…';
+
+        treeData = await fetchTree();
+        neonColor = randomNeonColor();
+        currentNeonColor = neonColor;
+
+        overlay.textContent = `Growing first tree from seed: "${treeData.seed}"`;
+
+        seedMesh = createSeedWordMesh(treeData.seed, neonColor);
+        scene.add(seedMesh);
+      }
+
+      const tree = buildTreeMeshes(treeData);
+      tree.seedMesh = seedMesh;
+      currentTree = tree;
+
+      await animateTreeGrowth(tree);
+
+      overlay.textContent = `Tree for "${tree.seed}" grown — rotating… then exploding…`;
+      await delay(ORBIT_DURATION_MS);
+
+      const result = await explodeAndMorphToNextSeed(tree, seedMesh);
+
+      disposeTree(tree);
+      disposeSeedMesh(seedMesh);
+      currentTree = null;
+      currentSeedMesh = null;
+
+      overlay.textContent = 'Explosion & morph done — starting next cycle…';
+      await delay(400);
+
+      runCycle(result.nextTreeData, result.nextSeedMesh, result.nextNeonColor);
+    }
+
+    // --------------------------------------------------
+    // RENDER LOOP
+    // --------------------------------------------------
+    function animate(time) {
+      requestAnimationFrame(animate);
+
+      orbitAngle += ROTATION_SPEED;
+      camera.position.set(
+        Math.cos(orbitAngle) * orbitRadius,
+        orbitHeight,
+        Math.sin(orbitAngle) * orbitRadius
+      );
+      camera.lookAt(orbitTarget);
+
+      updateParticles(time);
+      renderer.render(scene, camera);
+    }
+
+    // --------------------------------------------------
+    // MAIN ENTRY
+    // --------------------------------------------------
+    function main() {
+      overlay.textContent = 'JS main() started — loading font…';
+
+      if (!THREE.FontLoader) {
+        console.error('THREE.FontLoader is not defined:', THREE);
+        overlay.textContent = 'FontLoader missing — check script URLs.';
+        return;
+      }
+
+      initThree();
+
+      const loader = new THREE.FontLoader();
+      loader.load(
+        'https://threejs.org/examples/fonts/helvetiker_regular.typeface.json',
+        function (f) {
+          font = f;
+          overlay.textContent = 'Font loaded. Starting first tree…';
+          runCycle();
+        },
+        undefined,
+        function (err) {
+          console.error('Font load error:', err);
+          overlay.textContent = 'Failed to load font!';
+        }
+      );
+
+      animate();
+    }
+
+    main();
+  </script>
+</body>
+</html>
